@@ -25,6 +25,7 @@ export interface DownloadParams {
   formatId?: string;
   outputDir?: string;
   fileName?: string;
+  directUrl?: string;
 }
 
 /**
@@ -166,7 +167,8 @@ class DownloadStore {
       download_id: id,
       output_dir: params.outputDir,
       format_id: params.formatId,
-      custom_filename: params.fileName
+      custom_filename: params.fileName,
+      direct_url: params.directUrl
     };
 
     invoke<DownloadResult>('download_video', { request })

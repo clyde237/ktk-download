@@ -249,6 +249,7 @@
     title: string;
     formatId: string;
     outputDir?: string;
+    directUrl?: string;
   }): Promise<string | null> {
     isAdding = true;
     try {
@@ -256,7 +257,8 @@
         url: params.url,
         formatId: params.formatId,
         outputDir: params.outputDir,
-        fileName: params.title
+        fileName: params.title,
+        directUrl: params.directUrl
       });
       showDownloadWindow(id, params.title);
       if (params.outputDir) {
@@ -273,11 +275,15 @@
   async function handleDownload() {
     if (!inspectedVideo || isAdding) return;
     downloadStartError = null;
+    const chosenFormat = inspectedVideo.available_formats.find(
+      (f) => f.format_id === selectedQuality
+    );
     downloadStartError = await addDownload({
       url: inspectedVideo.source_url,
       title: inspectedVideo.title,
       formatId: selectedQuality,
-      outputDir: destination.selected ?? undefined
+      outputDir: destination.selected ?? undefined,
+      directUrl: chosenFormat?.direct_url
     });
     if (!downloadStartError) {
       // Le suivi se fait dans la popup : la fenêtre principale est prête pour le lien suivant.

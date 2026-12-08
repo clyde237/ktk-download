@@ -58,6 +58,9 @@ pub struct DownloadRequest {
     /// UUID choisi par le frontend pour corréler les événements `download-progress`
     /// et permettre l'annulation avant la fin de la commande (généré sinon)
     pub download_id: Option<String>,
+    /// URL directe de flux média pré-résolue lors de l'analyse (ex. playlist `.m3u8` extraite d'une page)
+    #[serde(default)]
+    pub direct_url: Option<String>,
 }
 
 /// Statut d'avancement d'un téléchargement.

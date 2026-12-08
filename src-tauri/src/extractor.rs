@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use regex::Regex;
-use reqwest::header::CONTENT_TYPE;
+use reqwest::header::{ACCEPT, ACCEPT_LANGUAGE, CONTENT_TYPE, HeaderMap, HeaderValue};
 use serde_json::Value;
 use tauri::{AppHandle, Emitter, Runtime};
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -193,16 +193,25 @@ pub async fn extract_with_ytdlp(
     ytdlp_bin: &Path,
     url: &str,
 ) -> Result<VideoMetadata, CommandError> {
-    let output = ytdlp_command(ytdlp_bin)
-        .arg("--dump-single-json")
+    extract_with_ytdlp_with_referer(ytdlp_bin, url, None).await
+}
+
+/// Variante de `extract_with_ytdlp` transmettant un en-tête `Referer` lorsque le flux l'exige.
+pub async fn extract_with_ytdlp_with_referer(
+    ytdlp_bin: &Path,
+    url: &str,
+    referer: Option<&str>,
+) -> Result<VideoMetadata, CommandError> {
+    let mut cmd = ytdlp_command(ytdlp_bin);
+    cmd.arg("--dump-single-json")
         .arg("--no-warnings")
-        .arg("--no-playlist")
-        .arg(url)
-        .output()
-        .await
-        .map_err(|e| {
-            CommandError::ExtractionFailed(format!("Échec d'exécution de yt-dlp : {}", e))
-        })?;
+        .arg("--no-playlist");
+    if let Some(ref_url) = referer {
+        cmd.arg("--referer").arg(ref_url);
+    }
+    let output = cmd.arg(url).output().await.map_err(|e| {
+        CommandError::ExtractionFailed(format!("Échec d'exécution de yt-dlp : {}", e))
+    })?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -258,11 +267,31 @@ pub async fn extract_with_ytdlp(
 /// Nom de plateforme des sources web génériques, identique à celui du validateur.
 const GENERIC_WEB_PLATFORM: &str = "Flux Web / Direct";
 
-/// Analyse de secours sans yt-dlp : reconnaît un fichier média servi directement, ou cherche dans
-/// le code HTML de la page un lien vers un flux MP4 ou HLS (.m3u8).
-async fn extract_from_webpage(url: &str) -> Result<VideoMetadata, CommandError> {
+/// Résultat d'une analyse directe de page web ou de fichier média.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WebStreamInfo {
+    pub title: String,
+    pub stream_url: String,
+    pub is_direct_media: bool,
+    pub file_size_bytes: Option<u64>,
+}
+
+/// Résout l'URL d'un flux vidéo (`.m3u8` ou `.mp4`) depuis une réponse HTTP directe ou le HTML
+/// d'une page web générique.
+pub async fn resolve_webpage_stream(url: &str) -> Result<WebStreamInfo, CommandError> {
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        ACCEPT,
+        HeaderValue::from_static("text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"),
+    );
+    headers.insert(
+        ACCEPT_LANGUAGE,
+        HeaderValue::from_static("en-US,en;q=0.9,fr;q=0.8"),
+    );
+
     let client = reqwest::Client::builder()
         .user_agent("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36")
+        .default_headers(headers)
         .build()
         .map_err(|e| CommandError::NetworkError(e.to_string()))?;
 
@@ -284,7 +313,12 @@ async fn extract_from_webpage(url: &str) -> Result<VideoMetadata, CommandError> 
     if is_direct_media(&content_type, response.url().path()) {
         let title = media_title_from_path(response.url().path());
         let file_size_bytes = response.content_length();
-        return Ok(web_stream_metadata(url, title, url, file_size_bytes));
+        return Ok(WebStreamInfo {
+            title,
+            stream_url: url.to_string(),
+            is_direct_media: true,
+            file_size_bytes,
+        });
     }
 
     let html = response
@@ -297,22 +331,123 @@ async fn extract_from_webpage(url: &str) -> Result<VideoMetadata, CommandError> 
     let title = title_regex
         .captures(&html)
         .and_then(|c| c.get(1))
-        .map(|m| m.as_str().trim().to_string())
+        .map(|m| decode_html_entities(m.as_str().trim()))
+        .filter(|t| !t.is_empty())
         .unwrap_or_else(|| "Vidéo Web".to_string());
 
-    // Recherche de flux directs MP4 ou HLS (.m3u8)
-    let stream_regex = Regex::new(r#"(https?://[^\s"'<>]+\.(?:m3u8|mp4)[^\s"'<>]*)"#).unwrap();
-    let Some(direct_stream_url) = stream_regex
-        .captures(&html)
-        .and_then(|c| c.get(1))
-        .map(|m| m.as_str().to_string())
-    else {
+    let Some(direct_stream_url) = select_best_stream_url_from_html(&html) else {
         return Err(CommandError::ExtractionFailed(
             "Aucune vidéo téléchargeable n'a été détectée sur cette page.".to_string(),
         ));
     };
 
-    Ok(web_stream_metadata(url, title, &direct_stream_url, None))
+    Ok(WebStreamInfo {
+        title,
+        stream_url: direct_stream_url,
+        is_direct_media: false,
+        file_size_bytes: None,
+    })
+}
+
+/// Analyse de secours sans extracteur spécialisé : reconnaît un fichier média servi directement,
+/// ou cherche dans le HTML de la page un flux HLS (.m3u8) ou MP4 puis résout ses qualités si
+/// `yt-dlp` est disponible.
+async fn extract_from_webpage(url: &str) -> Result<VideoMetadata, CommandError> {
+    let info = resolve_webpage_stream(url).await?;
+
+    if !info.is_direct_media
+        && let Some(ytdlp_bin) = find_ytdlp_binary()
+        && let Ok(mut metadata) =
+            extract_with_ytdlp_with_referer(&ytdlp_bin, &info.stream_url, Some(url)).await
+    {
+        if should_prefer_page_title(&metadata.title)
+            && !info.title.is_empty()
+            && info.title != "Vidéo Web"
+        {
+            metadata.title = info.title;
+        }
+        metadata.source_url = url.to_string();
+        metadata.source_platform = GENERIC_WEB_PLATFORM.to_string();
+        for format in &mut metadata.available_formats {
+            format.direct_url = Some(info.stream_url.clone());
+        }
+        return Ok(metadata);
+    }
+
+    Ok(web_stream_metadata(
+        url,
+        info.title,
+        &info.stream_url,
+        info.file_size_bytes,
+    ))
+}
+
+fn decode_html_entities(raw: &str) -> String {
+    raw.replace("&amp;", "&")
+        .replace("&quot;", "\"")
+        .replace("&#39;", "'")
+        .replace("&apos;", "'")
+        .replace("&lt;", "<")
+        .replace("&gt;", ">")
+}
+
+fn should_prefer_page_title(ytdlp_title: &str) -> bool {
+    let trimmed = ytdlp_title.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    trimmed.is_empty()
+        || lower == "unknown"
+        || lower == "vidéo sans titre"
+        || lower.contains("_tpl_")
+        || lower.ends_with(".m3u8")
+        || lower.ends_with(".mp4")
+        || lower.ends_with(".mpd")
+}
+
+/// Sélectionne le meilleur flux média présent dans le HTML en privilégiant les playlists HLS
+/// (`.m3u8`) et en évitant les aperçus vidéo/vignettes (`thumb-`, `.t.mp4`, etc.).
+fn select_best_stream_url_from_html(html: &str) -> Option<String> {
+    let stream_regex = Regex::new(r#"(https?://[^\s"'<>]+\.(?:m3u8|mp4)[^\s"'<>]*)"#).unwrap();
+
+    let mut best: Option<(u8, String)> = None;
+    for capture in stream_regex.captures_iter(html) {
+        let Some(matched) = capture.get(1) else {
+            continue;
+        };
+        let candidate = decode_html_entities(matched.as_str());
+        let priority = stream_candidate_priority(&candidate);
+
+        if priority == 0 {
+            return Some(candidate);
+        }
+        if best
+            .as_ref()
+            .is_none_or(|(best_prio, _)| priority < *best_prio)
+        {
+            best = Some((priority, candidate));
+        }
+    }
+
+    best.map(|(_, url)| url)
+}
+
+fn stream_candidate_priority(url: &str) -> u8 {
+    let lower = url.to_ascii_lowercase();
+    let path_without_query = lower.split(['?', '#']).next().unwrap_or(&lower);
+    let is_hls = path_without_query.ends_with(".m3u8") || lower.contains(".m3u8");
+    let is_thumbnail = lower.contains("thumb-")
+        || lower.contains("/thumb/")
+        || lower.contains("/thumbs/")
+        || path_without_query.ends_with(".t.mp4")
+        || path_without_query.ends_with(".t.av1.mp4")
+        || lower.contains("_preview.")
+        || lower.contains("/preview/");
+
+    match (is_hls, is_thumbnail) {
+        (true, false) => 0,
+        (true, true) => 1,
+        (false, false) => 2,
+        (false, true) => 3,
+    }
 }
 
 /// Une réponse est un fichier média si son type l'annonce, ou si un type binaire générique
@@ -382,18 +517,35 @@ pub async fn download_with_ytdlp<R: Runtime>(
     target_path: &Path,
     control: Option<Arc<DownloadControl>>,
 ) -> Result<(PathBuf, u64), CommandError> {
+    download_with_ytdlp_with_referer(app, download_id, url, quality, target_path, control, None)
+        .await
+}
+
+/// Variante de `download_with_ytdlp` transmettant un en-tête `Referer` lorsque le flux l'exige.
+pub async fn download_with_ytdlp_with_referer<R: Runtime>(
+    app: &AppHandle<R>,
+    download_id: &str,
+    url: &str,
+    quality: QualityPreset,
+    target_path: &Path,
+    control: Option<Arc<DownloadControl>>,
+    referer: Option<&str>,
+) -> Result<(PathBuf, u64), CommandError> {
     let ytdlp_bin = find_ytdlp_binary().ok_or_else(|| {
         CommandError::Internal("Le binaire yt-dlp est introuvable sur le système.".to_string())
     })?;
 
-    download_with_ytdlp_binary(
+    download_with_ytdlp_binary_impl(
         app,
         download_id,
-        url,
-        quality,
-        target_path,
+        YtdlpTransfer {
+            url,
+            quality,
+            target_path,
+            ytdlp_bin: &ytdlp_bin,
+            referer,
+        },
         control,
-        &ytdlp_bin,
     )
     .await
 }
@@ -408,6 +560,42 @@ pub async fn download_with_ytdlp_binary<R: Runtime>(
     control: Option<Arc<DownloadControl>>,
     ytdlp_bin: &Path,
 ) -> Result<(PathBuf, u64), CommandError> {
+    download_with_ytdlp_binary_impl(
+        app,
+        download_id,
+        YtdlpTransfer {
+            url,
+            quality,
+            target_path,
+            ytdlp_bin,
+            referer: None,
+        },
+        control,
+    )
+    .await
+}
+
+struct YtdlpTransfer<'a> {
+    url: &'a str,
+    quality: QualityPreset,
+    target_path: &'a Path,
+    ytdlp_bin: &'a Path,
+    referer: Option<&'a str>,
+}
+
+async fn download_with_ytdlp_binary_impl<R: Runtime>(
+    app: &AppHandle<R>,
+    download_id: &str,
+    transfer: YtdlpTransfer<'_>,
+    control: Option<Arc<DownloadControl>>,
+) -> Result<(PathBuf, u64), CommandError> {
+    let YtdlpTransfer {
+        url,
+        quality,
+        target_path,
+        ytdlp_bin,
+        referer,
+    } = transfer;
     let output = YtdlpOutput::for_target(target_path).ok_or_else(|| {
         CommandError::FileSystemError("Chemin de destination invalide.".to_string())
     })?;
@@ -436,15 +624,19 @@ pub async fn download_with_ytdlp_binary<R: Runtime>(
         .arg("--print")
         .arg(format!("after_move:{}%(filepath)s", FINAL_PATH_PREFIX))
         .arg("-o")
-        .arg(output.template())
-        .arg(url);
+        .arg(output.template());
 
     // Même binaire ffmpeg pour la détection ci-dessus et pour yt-dlp
     if let Some(ffmpeg) = &ffmpeg_bin {
         cmd.arg("--ffmpeg-location").arg(ffmpeg);
     }
 
+    if let Some(ref_url) = referer {
+        cmd.arg("--referer").arg(ref_url);
+    }
+
     cmd.args(quality.ytdlp_args(ffmpeg_bin.is_some()));
+    cmd.arg(url);
 
     cmd.stdout(Stdio::piped()).stderr(Stdio::piped());
 
@@ -1042,6 +1234,39 @@ mod tests {
             std::env::remove_var("TESTFAKETOOL_PATH");
         }
         let _ = std::fs::remove_file(&fake_tool);
+    }
+
+    #[test]
+    fn test_select_best_stream_url_from_html_prefers_hls_over_thumbnails() {
+        let html = r#"
+            <video src="https://thumb-v8.xhcdn.com/a/123/526x298.78.t.mp4"></video>
+            <video src="https://cdn.example.org/480p.mp4"></video>
+            <link rel="preload" href="https://video-am.xhcdn.com/token/029/_TPL_.av1.mp4.m3u8?a=1&amp;b=2" as="fetch"/>
+        "#;
+        assert_eq!(
+            select_best_stream_url_from_html(html).as_deref(),
+            Some("https://video-am.xhcdn.com/token/029/_TPL_.av1.mp4.m3u8?a=1&b=2")
+        );
+    }
+
+    #[test]
+    fn test_select_best_stream_url_from_html_skips_thumbnail_mp4_for_real_mp4() {
+        let html = r#"
+            <video src="https://thumb-v8.xhcdn.com/preview/clip.t.av1.mp4"></video>
+            <video src="https://video5.xhcdn.com/480p.h264.mp4"></video>
+        "#;
+        assert_eq!(
+            select_best_stream_url_from_html(html).as_deref(),
+            Some("https://video5.xhcdn.com/480p.h264.mp4")
+        );
+    }
+
+    #[test]
+    fn test_should_prefer_page_title() {
+        assert!(should_prefer_page_title("_TPL_.av1.mp4"));
+        assert!(should_prefer_page_title("master.m3u8"));
+        assert!(should_prefer_page_title("Vidéo sans titre"));
+        assert!(!should_prefer_page_title("Documentaire Nature 4K"));
     }
 
     #[test]
