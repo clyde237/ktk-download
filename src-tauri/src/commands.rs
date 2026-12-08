@@ -142,6 +142,13 @@ pub async fn download_video<R: tauri::Runtime>(
     request: DownloadRequest,
 ) -> Result<DownloadResult, CommandError> {
     let validated = validator::validate_and_sanitize_url(&request.url)?;
+    let validated_direct = request
+        .direct_url
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(validator::validate_and_sanitize_url)
+        .transpose()?;
     let output_dir = validate_output_dir(request.output_dir.as_deref())?;
     let quality = QualityPreset::parse(request.format_id.as_deref().unwrap_or_default())?;
 
@@ -188,18 +195,46 @@ pub async fn download_video<R: tauri::Runtime>(
     // ni extraire l'audio, il n'est donc possible qu'avec la qualité par défaut.
     let direct_stream_allowed =
         allows_direct_stream(&validated.platform) && quality == QualityPreset::Best;
-    let stream_directly = || {
-        downloader::download_stream(
-            &app,
-            &download_id,
-            &validated.canonical_url,
-            &target_path,
-            Some(Arc::clone(&control)),
-        )
+    let ctx = DownloadContext {
+        app: &app,
+        download_id: &download_id,
+        quality,
+        target_path: &target_path,
+        control: &control,
+        direct_stream_allowed,
     };
 
-    // yt-dlp en priorité ; le streaming direct seulement pour un fichier média servi tel quel
-    let download_result = if extractor::find_ytdlp_binary().is_some() {
+    // 1. Si une URL directe de flux a été pré-résolue lors de l'analyse, on la tente en priorité
+    //    (ex. playlist `.m3u8` extraite d'une page web) tout en conservant `canonical_url` en secours.
+    let mut pre_resolved_outcome = None;
+    if let Some(validated_direct) = validated_direct {
+        let res = download_resolved_stream(
+            &ctx,
+            &validated_direct.canonical_url,
+            &validated.canonical_url,
+        )
+        .await;
+        match res {
+            Ok(file) => pre_resolved_outcome = Some(Ok(file)),
+            Err(CommandError::DownloadCancelled) => {
+                pre_resolved_outcome = Some(Err(CommandError::DownloadCancelled));
+            }
+            Err(CommandError::DownloadPaused) => {
+                pre_resolved_outcome = Some(Err(CommandError::DownloadPaused));
+            }
+            Err(e) => {
+                log::warn!(
+                    "Échec avec direct_url ({:?}), nouvelle tentative depuis l'URL source...",
+                    e
+                );
+            }
+        }
+    }
+
+    // 2. yt-dlp sur l'URL canonique, puis résolution de secours depuis le HTML pour GenericWeb
+    let download_result = if let Some(outcome) = pre_resolved_outcome {
+        outcome
+    } else if extractor::find_ytdlp_binary().is_some() {
         match extractor::download_with_ytdlp(
             &app,
             &download_id,
@@ -214,21 +249,17 @@ pub async fn download_video<R: tauri::Runtime>(
             // Une annulation ou une pause volontaire ne doit pas relancer un autre moteur.
             Err(CommandError::DownloadCancelled) => Err(CommandError::DownloadCancelled),
             Err(CommandError::DownloadPaused) => Err(CommandError::DownloadPaused),
-            Err(e) if direct_stream_allowed => {
+            Err(ytdlp_err) if allows_direct_stream(&validated.platform) => {
                 log::warn!(
-                    "Échec yt-dlp ({:?}), tentative avec le moteur de streaming direct...",
-                    e
+                    "Échec yt-dlp ({:?}), recherche d'un flux dans la page ou streaming direct...",
+                    ytdlp_err
                 );
-                stream_directly()
-                    .await
-                    .map(|bytes| (target_path.clone(), bytes))
+                fallback_generic_web_download(&ctx, &validated.canonical_url, ytdlp_err).await
             }
             Err(e) => Err(e),
         }
     } else if direct_stream_allowed {
-        stream_directly()
-            .await
-            .map(|bytes| (target_path.clone(), bytes))
+        download_without_ytdlp(&ctx, &validated.canonical_url).await
     } else if allows_direct_stream(&validated.platform) {
         Err(CommandError::DownloadFailed(
             "yt-dlp est requis pour choisir une qualité ou extraire l'audio, mais il est introuvable sur le système.".to_string(),
@@ -258,6 +289,135 @@ pub async fn download_video<R: tauri::Runtime>(
         file_size_bytes: total_bytes,
         title,
     })
+}
+
+struct DownloadContext<'a, R: tauri::Runtime> {
+    app: &'a AppHandle<R>,
+    download_id: &'a str,
+    quality: QualityPreset,
+    target_path: &'a std::path::Path,
+    control: &'a Arc<downloader::DownloadControl>,
+    direct_stream_allowed: bool,
+}
+
+async fn download_resolved_stream<R: tauri::Runtime>(
+    ctx: &DownloadContext<'_, R>,
+    stream_url: &str,
+    referer_url: &str,
+) -> Result<(std::path::PathBuf, u64), CommandError> {
+    if extractor::find_ytdlp_binary().is_some() {
+        match extractor::download_with_ytdlp_with_referer(
+            ctx.app,
+            ctx.download_id,
+            stream_url,
+            ctx.quality,
+            ctx.target_path,
+            Some(Arc::clone(ctx.control)),
+            Some(referer_url),
+        )
+        .await
+        {
+            Ok(file) => return Ok(file),
+            Err(CommandError::DownloadCancelled) => return Err(CommandError::DownloadCancelled),
+            Err(CommandError::DownloadPaused) => return Err(CommandError::DownloadPaused),
+            Err(e) if !ctx.direct_stream_allowed => return Err(e),
+            Err(_) => {}
+        }
+    }
+
+    if ctx.direct_stream_allowed {
+        downloader::download_stream_with_referer(
+            ctx.app,
+            ctx.download_id,
+            stream_url,
+            ctx.target_path,
+            Some(Arc::clone(ctx.control)),
+            Some(referer_url),
+        )
+        .await
+        .map(|bytes| (ctx.target_path.to_path_buf(), bytes))
+    } else {
+        Err(CommandError::DownloadFailed(
+            "yt-dlp est requis pour cette qualité mais n'a pas pu télécharger le flux.".to_string(),
+        ))
+    }
+}
+
+async fn fallback_generic_web_download<R: tauri::Runtime>(
+    ctx: &DownloadContext<'_, R>,
+    source_url: &str,
+    ytdlp_err: CommandError,
+) -> Result<(std::path::PathBuf, u64), CommandError> {
+    if let Ok(info) = extractor::resolve_webpage_stream(source_url).await {
+        if !info.is_direct_media && info.stream_url != source_url {
+            if let Ok(validated_stream) = validator::validate_and_sanitize_url(&info.stream_url) {
+                match download_resolved_stream(ctx, &validated_stream.canonical_url, source_url)
+                    .await
+                {
+                    Ok(file) => return Ok(file),
+                    Err(CommandError::DownloadCancelled) => {
+                        return Err(CommandError::DownloadCancelled);
+                    }
+                    Err(CommandError::DownloadPaused) => {
+                        return Err(CommandError::DownloadPaused);
+                    }
+                    Err(_) => {}
+                }
+            }
+        } else if info.is_direct_media && ctx.direct_stream_allowed {
+            match downloader::download_stream(
+                ctx.app,
+                ctx.download_id,
+                source_url,
+                ctx.target_path,
+                Some(Arc::clone(ctx.control)),
+            )
+            .await
+            {
+                Ok(bytes) => return Ok((ctx.target_path.to_path_buf(), bytes)),
+                Err(CommandError::DownloadCancelled) => {
+                    return Err(CommandError::DownloadCancelled);
+                }
+                Err(CommandError::DownloadPaused) => return Err(CommandError::DownloadPaused),
+                Err(_) => {}
+            }
+        }
+    }
+
+    // Préserve le diagnostic précis de yt-dlp au lieu de le masquer par une erreur générique HTTP.
+    Err(ytdlp_err)
+}
+
+async fn download_without_ytdlp<R: tauri::Runtime>(
+    ctx: &DownloadContext<'_, R>,
+    source_url: &str,
+) -> Result<(std::path::PathBuf, u64), CommandError> {
+    if let Ok(info) = extractor::resolve_webpage_stream(source_url).await
+        && !info.is_direct_media
+        && info.stream_url != source_url
+        && let Ok(validated_stream) = validator::validate_and_sanitize_url(&info.stream_url)
+    {
+        return downloader::download_stream_with_referer(
+            ctx.app,
+            ctx.download_id,
+            &validated_stream.canonical_url,
+            ctx.target_path,
+            Some(Arc::clone(ctx.control)),
+            Some(source_url),
+        )
+        .await
+        .map(|bytes| (ctx.target_path.to_path_buf(), bytes));
+    }
+
+    downloader::download_stream(
+        ctx.app,
+        ctx.download_id,
+        source_url,
+        ctx.target_path,
+        Some(Arc::clone(ctx.control)),
+    )
+    .await
+    .map(|bytes| (ctx.target_path.to_path_buf(), bytes))
 }
 
 /// Le streaming direct enregistre la réponse HTTP telle quelle : il ne convient qu'à un fichier

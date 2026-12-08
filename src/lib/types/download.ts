@@ -59,6 +59,8 @@ export interface DownloadRequest {
   custom_filename?: string;
   /** UUID généré côté client pour corréler les événements `download-progress` et annuler. */
   download_id?: string;
+  /** URL directe de flux média pré-résolue lors de l'analyse. */
+  direct_url?: string;
 }
 
 /**

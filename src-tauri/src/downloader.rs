@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use futures_util::StreamExt;
 use reqwest::StatusCode;
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue, RANGE, USER_AGENT};
+use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderValue, RANGE, REFERER, USER_AGENT};
 use tauri::{AppHandle, Emitter, Runtime};
 use tokio::io::{AsyncWriteExt, BufWriter};
 
@@ -249,6 +249,26 @@ pub async fn download_stream<R: Runtime>(
     target_file_path: &Path,
     control: Option<Arc<DownloadControl>>,
 ) -> Result<u64, CommandError> {
+    download_stream_with_referer(
+        app,
+        download_id,
+        source_url,
+        target_file_path,
+        control,
+        None,
+    )
+    .await
+}
+
+/// Variante de `download_stream` transmettant un en-tête `Referer` lorsque le CDN l'exige.
+pub async fn download_stream_with_referer<R: Runtime>(
+    app: &AppHandle<R>,
+    download_id: &str,
+    source_url: &str,
+    target_file_path: &Path,
+    control: Option<Arc<DownloadControl>>,
+    referer: Option<&str>,
+) -> Result<u64, CommandError> {
     // 1. Création des répertoires parents si nécessaires
     if let Some(parent) = target_file_path.parent() {
         tokio::fs::create_dir_all(parent)
@@ -270,6 +290,11 @@ pub async fn download_stream<R: Runtime>(
         HeaderValue::from_static("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"),
     );
     headers.insert(ACCEPT, HeaderValue::from_static("*/*"));
+    if let Some(ref_url) = referer
+        && let Ok(val) = HeaderValue::from_str(ref_url)
+    {
+        headers.insert(REFERER, val);
+    }
 
     let client = reqwest::Client::builder()
         .default_headers(headers)

@@ -172,6 +172,7 @@ exit 0
         output_dir: Some(target_dir.to_string_lossy().to_string()),
         custom_filename: Some("MonFilmComplet".to_string()),
         download_id: Some(download_id.clone()),
+        direct_url: None,
     };
 
     tauri::async_runtime::block_on(async {
@@ -253,6 +254,7 @@ done
         output_dir: Some(target_dir.to_string_lossy().to_string()),
         custom_filename: Some("FilmAnnule".to_string()),
         download_id: Some(download_id.clone()),
+        direct_url: None,
     };
 
     let cancelled_event_received = Arc::new(AtomicBool::new(false));
@@ -352,6 +354,7 @@ done
         output_dir: Some(target_dir.to_string_lossy().to_string()),
         custom_filename: Some("FilmEnPause".to_string()),
         download_id: Some(download_id.clone()),
+        direct_url: None,
     };
 
     tauri::async_runtime::block_on(async {
@@ -439,6 +442,7 @@ fn test_ipc_invalid_inputs_roundtrip() {
             output_dir: None,
             custom_filename: None,
             download_id: None,
+            direct_url: None,
         };
         let err = download_video(
             app.handle().clone(),
@@ -456,6 +460,7 @@ fn test_ipc_invalid_inputs_roundtrip() {
             output_dir: Some("../dossier_relatif_interdit".to_string()),
             custom_filename: None,
             download_id: None,
+            direct_url: None,
         };
         let err = download_video(
             app.handle().clone(),
@@ -473,6 +478,7 @@ fn test_ipc_invalid_inputs_roundtrip() {
             output_dir: None,
             custom_filename: None,
             download_id: None,
+            direct_url: None,
         };
         let err = download_video(
             app.handle().clone(),
@@ -482,5 +488,94 @@ fn test_ipc_invalid_inputs_roundtrip() {
         .await
         .unwrap_err();
         assert!(matches!(err, CommandError::DownloadFailed(_)));
+
+        // 4. direct_url invalide (SSRF) rejetée avant d'enregistrer l'identifiant dans le registre
+        let guarded_id = uuid::Uuid::new_v4().to_string();
+        let req_bad_direct = DownloadRequest {
+            url: "https://example.com/watch/123".to_string(),
+            format_id: Some("best".to_string()),
+            output_dir: None,
+            custom_filename: None,
+            download_id: Some(guarded_id.clone()),
+            direct_url: Some("http://127.0.0.1:42124/internal.m3u8".to_string()),
+        };
+        let err = download_video(
+            app.handle().clone(),
+            app.state::<DownloadRegistry>(),
+            req_bad_direct,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(err, CommandError::InvalidUrl(_)));
+        assert!(
+            !app.state::<DownloadRegistry>().is_active(&guarded_id),
+            "Un direct_url invalide ne doit pas laisser l'identifiant actif dans DownloadRegistry"
+        );
     });
+}
+
+#[test]
+fn test_ipc_direct_url_fallback_and_referer_roundtrip() {
+    let _guard = ENV_LOCK.lock().unwrap();
+
+    // Le mock échoue sur la page source mais réussit quand direct_url + --referer sont fournis
+    let script = r#"#!/bin/sh
+TARGET_FILE=""
+REFERER=""
+URL=""
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    -o) TARGET_FILE="$2"; shift 2 ;;
+    --referer) REFERER="$2"; shift 2 ;;
+    https://*) URL="$1"; shift 1 ;;
+    *) shift 1 ;;
+  esac
+done
+
+if [ "$URL" = "https://cdn.example.org/stream/master.m3u8" ] && [ "$REFERER" = "https://site.example.org/watch/123" ]; then
+  ACTUAL_FILE=$(echo "$TARGET_FILE" | sed 's/%(ext)s/mp4/')
+  echo "Flux HLS téléchargé" > "$ACTUAL_FILE"
+  echo "ktk-file:$ACTUAL_FILE"
+  exit 0
+fi
+
+echo "ERROR: [generic] No video formats found!" >&2
+exit 1
+"#;
+    let mock_bin = create_mock_script(script);
+    unsafe {
+        std::env::set_var("YTDLP_PATH", &mock_bin);
+    }
+
+    let app = Box::leak(Box::new(tauri::test::mock_app()));
+    app.manage(DownloadRegistry::default());
+    let target_dir = std::env::temp_dir().join(format!("ktk-ipc-direct-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&target_dir).unwrap();
+
+    let request = DownloadRequest {
+        url: "https://site.example.org/watch/123".to_string(),
+        format_id: Some("best".to_string()),
+        output_dir: Some(target_dir.to_string_lossy().to_string()),
+        custom_filename: Some("FluxSecours".to_string()),
+        download_id: None,
+        direct_url: Some("https://cdn.example.org/stream/master.m3u8".to_string()),
+    };
+
+    tauri::async_runtime::block_on(async {
+        let res = download_video(
+            app.handle().clone(),
+            app.state::<DownloadRegistry>(),
+            request,
+        )
+        .await
+        .expect("Le téléchargement via direct_url doit réussir");
+        assert!(Path::new(&res.file_path).exists());
+        let _ = std::fs::remove_file(&res.file_path);
+        let _ = std::fs::remove_dir_all(&target_dir);
+    });
+
+    unsafe {
+        std::env::remove_var("YTDLP_PATH");
+    }
+    let _ = std::fs::remove_file(&mock_bin);
 }
