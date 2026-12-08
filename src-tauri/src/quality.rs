@@ -156,7 +156,12 @@ pub fn quality_options(raw_formats: &[Value]) -> Vec<VideoFormat> {
 }
 
 fn has_video(format: &Value) -> bool {
-    format["vcodec"].as_str().is_some_and(|v| v != "none")
+    match format["vcodec"].as_str() {
+        Some("none") => false,
+        Some(_) => true,
+        // Les playlists HLS génériques omettent souvent `vcodec` alors que la résolution est connue.
+        None => format["height"].as_u64().is_some() || format["width"].as_u64().is_some(),
+    }
 }
 
 fn has_audio(format: &Value) -> bool {
@@ -340,6 +345,21 @@ mod tests {
         let options = quality_options(&[json!({"format_id": "mp4", "ext": "mp4"})]);
         let ids: Vec<&str> = options.iter().map(|o| o.format_id.as_str()).collect();
         assert_eq!(ids, vec!["best", "audio_only"]);
+    }
+
+    #[test]
+    fn test_quality_options_hls_without_vcodec_exposes_heights() {
+        // Cas des playlists HLS (.m3u8) sans attribut CODECS : yt-dlp renvoie vcodec: null mais
+        // connaît width/height pour chaque variante.
+        let formats = vec![
+            json!({"format_id": "562", "width": 854, "height": 480, "vcodec": null, "acodec": null, "ext": "mp4"}),
+            json!({"format_id": "1018", "width": 1280, "height": 720, "vcodec": null, "acodec": null, "ext": "mp4"}),
+            json!({"format_id": "2903", "width": 1920, "height": 1080, "vcodec": null, "acodec": null, "ext": "mp4"}),
+        ];
+        let options = quality_options(&formats);
+        let ids: Vec<&str> = options.iter().map(|o| o.format_id.as_str()).collect();
+        assert_eq!(ids, vec!["best", "1080p", "720p", "480p", "audio_only"]);
+        assert_eq!(options[0].resolution.as_deref(), Some("1080p"));
     }
 
     #[test]
