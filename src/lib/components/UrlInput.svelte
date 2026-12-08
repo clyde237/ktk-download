@@ -1,6 +1,7 @@
 <script lang="ts">
   import { invoke } from '@tauri-apps/api/core';
   import type { CommandError, ValidatedUrlPayload, VideoMetadata } from '../types/download';
+  import { canAutoInspectAfterPaste, readClipboardText } from '../utils/clipboard';
   import { formatErrorMessage } from '../utils/format';
 
   interface Props {
@@ -32,10 +33,13 @@
   let hasInteracted = $state(false);
   let hasBlurred = $state(false);
   let inspectAttempted = $state(false);
-  let pasteNotification = $state<string | null>(null);
+  let pasteNotification = $state<{ message: string; isWarning: boolean } | null>(null);
 
   let inputElement: HTMLInputElement | null = null;
   let debounceTimer: ReturnType<typeof setTimeout> | null = null;
+  let pasteToastTimer: ReturnType<typeof setTimeout> | null = null;
+  let pendingPasteInspect = false;
+  let validationRequestId = 0;
 
   $effect(() => {
     if (autofocus && inputElement) {
@@ -64,7 +68,18 @@
     Boolean((hasInteracted && hasBlurred) || inspectAttempted) && Boolean(validationError)
   );
 
+  function showPasteFeedback(message: string, isWarning = false) {
+    pasteNotification = { message, isWarning };
+    if (pasteToastTimer) {
+      clearTimeout(pasteToastTimer);
+    }
+    pasteToastTimer = setTimeout(() => {
+      pasteNotification = null;
+    }, 2500);
+  }
+
   async function runValidation(rawText: string) {
+    const requestId = ++validationRequestId;
     const trimmed = rawText.trim();
     if (!trimmed) {
       validationResult = null;
@@ -84,14 +99,65 @@
     isValidating = true;
     try {
       const result = await invoke<ValidatedUrlPayload>('validate_url', { url: trimmed });
+      if (requestId !== validationRequestId) return;
       validationResult = result;
       validationError = null;
     } catch (err: unknown) {
+      if (requestId !== validationRequestId) return;
       validationResult = null;
       validationError = formatErrorMessage(err);
     } finally {
-      isValidating = false;
+      if (requestId === validationRequestId) {
+        isValidating = false;
+      }
     }
+  }
+
+  async function applyPastedValue(rawText: string) {
+    const trimmed = rawText.trim();
+    url = trimmed;
+    hasInteracted = true;
+    hasBlurred = true;
+    inspectAttempted = false;
+
+    if (debounceTimer) {
+      clearTimeout(debounceTimer);
+    }
+
+    if (!trimmed) {
+      validationResult = null;
+      validationError = null;
+      return;
+    }
+
+    showPasteFeedback('Lien collé depuis le presse-papier');
+    await runValidation(trimmed);
+
+    if (
+      canAutoInspectAfterPaste({
+        hasValidationResult: validationResult !== null,
+        validationError,
+        isInspecting,
+        disabled
+      })
+    ) {
+      await handleInspect();
+    }
+  }
+
+  function handleInputPaste() {
+    if (disabled || isInspecting) return;
+    pendingPasteInspect = true;
+    // Filet de sécurité si le collage remplace une valeur identique sans déclencher `input`
+    setTimeout(() => {
+      if (pendingPasteInspect) {
+        pendingPasteInspect = false;
+        const current = (inputElement?.value ?? url).trim();
+        if (current && !isInspecting && !disabled) {
+          void applyPastedValue(current);
+        }
+      }
+    }, 0);
   }
 
   function handleInput(event: Event) {
@@ -101,6 +167,12 @@
 
     if (debounceTimer) {
       clearTimeout(debounceTimer);
+    }
+
+    if (pendingPasteInspect) {
+      pendingPasteInspect = false;
+      void applyPastedValue(url);
+      return;
     }
 
     debounceTimer = setTimeout(() => {
@@ -116,33 +188,28 @@
   }
 
   async function handlePaste() {
-    try {
-      const text = await navigator.clipboard.readText();
-      const trimmed = text.trim();
-      if (!trimmed) return;
-
-      url = trimmed;
-      hasInteracted = true;
-      hasBlurred = true;
-      inspectAttempted = false;
-
-      pasteNotification = 'Lien collé depuis le presse-papier';
-      setTimeout(() => {
-        pasteNotification = null;
-      }, 2500);
-
-      if (debounceTimer) {
-        clearTimeout(debounceTimer);
-      }
-      await runValidation(trimmed);
+    if (disabled || isInspecting) return;
+    const raw = await readClipboardText();
+    if (raw === null) {
+      showPasteFeedback('Presse-papier vide ou inaccessible', true);
       inputElement?.focus();
-    } catch (err) {
-      console.warn('Accès presse-papier restreint :', err);
-      inputElement?.focus();
+      return;
     }
+
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      showPasteFeedback('Le presse-papier est vide', true);
+      inputElement?.focus();
+      return;
+    }
+
+    await applyPastedValue(trimmed);
+    inputElement?.focus();
   }
 
   function handleClear() {
+    validationRequestId++;
+    pendingPasteInspect = false;
     url = '';
     validationResult = null;
     validationError = null;
@@ -257,12 +324,16 @@
       type="url"
       inputmode="url"
       autocomplete="url"
+      autocorrect="off"
+      autocapitalize="none"
+      enterkeyhint="go"
       spellcheck="false"
       value={url}
       {placeholder}
       disabled={disabled || isInspecting}
       aria-describedby="url-formats-hint {shouldShowError ? 'url-validation-error' : ''}"
       aria-invalid={shouldShowError ? 'true' : 'false'}
+      onpaste={handleInputPaste}
       oninput={handleInput}
       onblur={handleBlur}
       onkeydown={handleKeyDown}
@@ -355,7 +426,7 @@
 
   <!-- Notification contextuelle de collage -->
   {#if pasteNotification}
-    <div class="toast-indicator" role="status">
+    <div class="toast-indicator" class:is-warning={pasteNotification.isWarning} role="status">
       <svg
         width="14"
         height="14"
@@ -365,9 +436,15 @@
         stroke-width="2.5"
         aria-hidden="true"
       >
-        <polyline points="20 6 9 17 4 12" />
+        {#if pasteNotification.isWarning}
+          <circle cx="12" cy="12" r="10" />
+          <line x1="12" y1="8" x2="12" y2="12" />
+          <line x1="12" y1="16" x2="12.01" y2="16" />
+        {:else}
+          <polyline points="20 6 9 17 4 12" />
+        {/if}
       </svg>
-      <span>{pasteNotification}</span>
+      <span>{pasteNotification.message}</span>
     </div>
   {/if}
 
@@ -638,6 +715,11 @@
     font-size: var(--text-xs);
     font-weight: 500;
     animation: fade-in var(--duration-base) var(--ease-out);
+  }
+
+  .toast-indicator.is-warning {
+    background-color: var(--color-danger-wash);
+    color: var(--color-danger);
   }
 
   /* Plateforme détectée */
